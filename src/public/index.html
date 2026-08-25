@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat Agent Demo</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    height: 100vh; display: flex; flex-direction: column;
+    background: #f5f5f7; color: #1d1d1f;
+  }
+  header {
+    padding: 12px 16px; background: #fff; border-bottom: 1px solid #e5e5ea;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  #messages {
+    flex: 1; overflow-y: auto; padding: 16px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .user {
+    align-self: flex-end; max-width: 75%;
+    background: #0a84ff; color: #fff;
+    padding: 10px 14px; border-radius: 14px;
+    white-space: pre-wrap; word-break: break-word; line-height: 1.5;
+  }
+  .turn {
+    align-self: flex-start; max-width: 75%;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .turn .text {
+    background: #fff; border: 1px solid #e5e5ea;
+    padding: 10px 14px; border-radius: 14px;
+    white-space: pre-wrap; word-break: break-word; line-height: 1.5;
+  }
+  .tool {
+    font-size: 12px; color: #7a6a35;
+    background: #fdf6e3; border: 1px solid #eee0b3;
+    padding: 6px 10px; border-radius: 8px; word-break: break-all;
+  }
+  .error { color: #d70015; }
+  footer {
+    display: flex; gap: 8px; padding: 12px 16px;
+    background: #fff; border-top: 1px solid #e5e5ea;
+  }
+  #input {
+    flex: 1; padding: 10px 12px; font-size: 14px;
+    border: 1px solid #d1d1d6; border-radius: 10px; outline: none;
+  }
+  #input:focus { border-color: #0a84ff; }
+  button {
+    padding: 10px 18px; font-size: 14px; border: none; border-radius: 10px;
+    background: #0a84ff; color: #fff; cursor: pointer;
+  }
+  button:disabled { opacity: .4; cursor: default; }
+  header button { background: #e5e5ea; color: #1d1d1f; padding: 6px 12px; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Chat Agent Demo</strong>
+  <button id="reset">新对话</button>
+</header>
+<div id="messages"></div>
+<footer>
+  <input id="input" placeholder="输入消息，例如：杭州今天天气怎么样？" autocomplete="off">
+  <button id="send">发送</button>
+</footer>
+
+<script>
+let sessionId = crypto.randomUUID();
+const messagesEl = document.getElementById("messages");
+const inputEl = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+
+function scrollToBottom() {
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function addUser(text) {
+  const div = document.createElement("div");
+  div.className = "user";
+  div.textContent = text;
+  messagesEl.appendChild(div);
+  scrollToBottom();
+}
+
+function addTurn() {
+  const turn = document.createElement("div");
+  turn.className = "turn";
+  messagesEl.appendChild(turn);
+  scrollToBottom();
+  return turn;
+}
+
+function appendText(turn, delta) {
+  let el = turn.querySelector(".text");
+  if (!el) {
+    el = document.createElement("div");
+    el.className = "text";
+    turn.appendChild(el);
+  }
+  el.textContent += delta;
+  scrollToBottom();
+}
+
+function addTool(turn, text) {
+  const el = document.createElement("div");
+  el.className = "tool";
+  el.textContent = text;
+  turn.appendChild(el);
+  scrollToBottom();
+}
+
+function truncate(s, n = 100) {
+  return s.length > n ? s.slice(0, n) + "…" : s;
+}
+
+// 解析一段完整的 SSE 消息（以 \n\n 结尾）
+function parseSSE(raw) {
+  let event = "message";
+  let data = "";
+  for (const line of raw.split("\n")) {
+    if (line.startsWith("event: ")) event = line.slice(7);
+    else if (line.startsWith("data: ")) data += line.slice(6);
+  }
+  if (!data) return null;
+  return { event, data: JSON.parse(data) };
+}
+
+function handleEvent(evt, turn) {
+  switch (evt.event) {
+    case "text":
+      appendText(turn, evt.data.delta);
+      break;
+    case "tool_call":
+      addTool(turn, "🔧 调用工具 " + evt.data.name + "：" + truncate(JSON.stringify(evt.data.input)));
+      break;
+    case "tool_result":
+      addTool(turn, "✅ " + evt.data.name + " 返回：" + truncate(evt.data.result));
+      break;
+    case "error": {
+      const el = document.createElement("div");
+      el.className = "text error";
+      el.textContent = "❌ " + evt.data.message;
+      turn.appendChild(el);
+      scrollToBottom();
+      break;
+    }
+  }
+}
+
+async function send() {
+  const message = inputEl.value.trim();
+  if (!message || sendBtn.disabled) return;
+  inputEl.value = "";
+  sendBtn.disabled = true;
+  addUser(message);
+  const turn = addTurn();
+
+  try {
+    const resp = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId, message }),
+    });
+    if (!resp.ok || !resp.body) throw new Error("HTTP " + resp.status);
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) !== -1) {
+        const raw = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        const evt = parseSSE(raw);
+        if (evt) handleEvent(evt, turn);
+      }
+    }
+  } catch (err) {
+    const el = document.createElement("div");
+    el.className = "text error";
+    el.textContent = "❌ 网络错误：" + err.message;
+    turn.appendChild(el);
+  } finally {
+    sendBtn.disabled = false;
+    inputEl.focus();
+  }
+}
+
+sendBtn.addEventListener("click", send);
+inputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") send();
+});
+document.getElementById("reset").addEventListener("click", () => {
+  sessionId = crypto.randomUUID();
+  messagesEl.innerHTML = "";
+  inputEl.focus();
+});
+inputEl.focus();
+</script>
+</body>
+</html>
